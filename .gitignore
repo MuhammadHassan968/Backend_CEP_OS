@@ -1,0 +1,32 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Environment configuration
+.env
+!.env.example
+
+# SQLite Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploads directory (keep directory structure, ignore dynamic files)
+uploads/*
+!uploads/.gitkeep
+
+# Operating System & IDE artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporary test image
+test_damage_sample.jpg
