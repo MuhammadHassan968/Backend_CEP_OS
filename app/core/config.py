@@ -67,9 +67,20 @@ class Settings(BaseSettings):
 
     @property
     def ml_base_url(self) -> str:
-        """Resolve base URL preferring ML_API_BASE_URL or fallback to ML_API_URL."""
-        url = self.ML_API_BASE_URL or self.ML_API_URL or "https://d27aph0gu4g2ie.cloudfront.net"
-        return url.rstrip("/")
+        """Resolve base URL preferring ML_API_BASE_URL or fallback to ML_API_URL, with robust sanitization."""
+        raw_url = self.ML_API_BASE_URL or self.ML_API_URL or "https://d27aph0gu4g2ie.cloudfront.net"
+        raw_url = raw_url.strip().strip("'\"")
+        # Handle cases where markdown link was pasted into env var (e.g. [url](url))
+        if "(" in raw_url and ")" in raw_url:
+            raw_url = raw_url.split("(")[-1].split(")")[0].strip()
+        elif raw_url.startswith("[") and raw_url.endswith("]"):
+            raw_url = raw_url[1:-1].strip()
+
+        raw_url = raw_url.strip().strip("'\"")
+        if not raw_url.startswith("http://") and not raw_url.startswith("https://"):
+            raw_url = f"https://{raw_url.lstrip('/')}"
+
+        return raw_url.rstrip("/")
 
     @property
     def database_url_resolved(self) -> str:

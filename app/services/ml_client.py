@@ -44,7 +44,16 @@ class MLClient:
         max_retries: Optional[int] = None,
         retry_delays: Optional[List[float]] = None,
     ):
-        self.base_url = (base_url or settings.ml_base_url).rstrip("/")
+        raw_base = base_url or settings.ml_base_url
+        if "(" in raw_base and ")" in raw_base:
+            raw_base = raw_base.split("(")[-1].split(")")[0].strip()
+        elif raw_base.startswith("[") and raw_base.endswith("]"):
+            raw_base = raw_base[1:-1].strip()
+        raw_base = raw_base.strip().strip("'\"")
+        if not raw_base.startswith("http://") and not raw_base.startswith("https://"):
+            raw_base = f"https://{raw_base.lstrip('/')}"
+
+        self.base_url = raw_base.rstrip("/")
         self.endpoint = settings.ML_API_ENDPOINT
         self.health_endpoint = settings.ML_API_HEALTH_ENDPOINT
         self.video_endpoint = settings.ML_API_VIDEO_ENDPOINT
