@@ -1,8 +1,8 @@
 # 🛣️ AI-Powered Road Damage Detection & Repair Prioritization System Backend
 
-An asynchronous, production-ready backend service built with **Python 3.10+**, **FastAPI**, **SQLAlchemy 2.0 (Async)**, **SQLite (`aiosqlite`)**, **Pydantic v2**, and **HTTPX**.
+An asynchronous, production-ready, Vercel-deployable backend service built with **Python 3.10+**, **FastAPI**, **SQLAlchemy 2.0 (Async)**, **PostgreSQL (`asyncpg`)**, **SQLite (`aiosqlite`)**, **Pydantic v2**, and **HTTPX**.
 
-This system automates municipal and highway road condition monitoring. It ingests inspection imagery and video feeds, analyzes road distress using an external **YOLO deep learning inference engine**, applies **geospatial deduplication within 20 meters**, computes a multi-factor **repair priority score (0–100)**, bundles maintenance work-orders across road corridors, and verifies repair authenticity using **AI Proof-of-Repair validation**.
+This system automates municipal and highway road condition monitoring. It ingests inspection imagery and video feeds, analyzes road distress using an external **YOLO deep learning inference engine**, applies **geospatial deduplication within 20 meters**, computes a multi-factor **repair priority score (0–100)**, bundles maintenance work-orders across road corridors, and verifies repair authenticity using **AI Proof-of-Repair validation**. Ready for one-click deployment on **Vercel Serverless** with Neon/Supabase PostgreSQL or local SQLite development.
 
 ---
 
@@ -302,13 +302,15 @@ On first launch (or by triggering `POST /api/v1/demo/seed`), the system automati
 
 ```text
 road-damage-backend/
+├── api/
+│   └── index.py                 # Vercel Serverless Function entry point
 ├── app/
 │   ├── __init__.py
 │   ├── main.py                  # Entrypoint: lifespan startup/shutdown, CORS, static mounting
 │   ├── core/
 │   │   ├── __init__.py
 │   │   ├── config.py            # Pydantic v2 Settings, env management, directory validation
-│   │   ├── database.py          # SQLAlchemy 2.0 async engine, AsyncSessionLocal, init_db
+│   │   ├── database.py          # SQLAlchemy 2.0 async engine (PostgreSQL + SQLite), AsyncSessionLocal
 │   │   └── seed.py              # Rawalpindi/Islamabad demo data generator & image synthesis
 │   ├── models/
 │   │   ├── __init__.py
@@ -318,7 +320,7 @@ road-damage-backend/
 │   │   └── ticket.py            # Pydantic v2 schemas: Reports, Tickets, Bundles, Verification
 │   ├── services/
 │   │   ├── __init__.py
-│   │   ├── ml_client.py         # Async HTTP client for CloudFront YOLO API (image & video)
+│   │   ├── ml_client.py         # Async HTTP client for CloudFront YOLO API (image & video + retries)
 │   │   └── ticket_service.py    # Haversine deduplication, priority calculator, bundling
 │   └── routers/
 │       ├── __init__.py
@@ -326,10 +328,12 @@ road-damage-backend/
 │       ├── tickets.py           # CRUD, /nearby-bundle, /status (with verification)
 │       ├── analytics.py         # GET /analytics/summary, class & severity distributions
 │       └── demo.py              # POST /demo/seed
-├── uploads/                     # Local storage for images and videos (served via /uploads)
+├── uploads/                     # Storage for images and videos (/tmp/uploads on Vercel)
 ├── .env                         # Environment variables file
 ├── .env.example                 # Template for environment configuration
+├── .gitignore                   # Ignored files (.env, *.db, __pycache__, .venv, uploads)
 ├── requirements.txt             # Locked Python production dependencies
+├── vercel.json                  # Vercel serverless deployment configuration
 ├── test_backend.py              # Smart business logic test suite
 ├── test_integration.py          # Router integration and lifecycle test suite
 ├── test_live_integration.py     # Live CloudFront ML integration test script
@@ -680,22 +684,41 @@ python test_backend.py
 
 ---
 
-## 🛡️ Production Deployment Recommendations
+## 🛡️ Production & Vercel Serverless Deployment
 
-1. **Database Migration to PostgreSQL**:
-   - For high-volume multi-instance deployments, substitute SQLite with PostgreSQL and PostGIS by updating `DATABASE_URL`:
-     ```ini
-     DATABASE_URL="postgresql+asyncpg://user:password@localhost:5432/road_damage_db"
-     ```
+### 1. Vercel Serverless Deployment
 
-2. **Reverse Proxy (Nginx / Cloudflare)**:
-   - Place Nginx or Cloudflare in front of Uvicorn to handle TLS termination, client body buffer limits ($50\text{MB}$ for videos), and rate limiting.
+The project is structured for native deployment to **Vercel Serverless Functions**:
+- `api/index.py` exports the FastAPI ASGI `app`.
+- `vercel.json` directs incoming traffic to `@vercel/python`.
+- Temporary uploads and SQLite database fallbacks automatically resolve to `/tmp` in serverless execution contexts.
 
-3. **Background Worker Processing**:
-   - For long video files, use Celery or ARQ with a Redis broker to queue and poll `/detect/video/jobs` asynchronously.
+#### Deploying with Vercel CLI:
+```bash
+# Install Vercel CLI if needed
+npm install -g vercel
 
-4. **Object Storage**:
-   - For multi-server clusters, replace local `uploads/` directory with an S3-compatible bucket (AWS S3, MinIO, or Cloudflare R2).
+# Deploy directly from repository root
+vercel
+```
+
+#### Production Database on Vercel:
+For persistent serverless data across cold starts, configure a managed PostgreSQL instance (e.g., [Neon](https://neon.tech), [Supabase](https://supabase.com), or AWS RDS) in your Vercel Project Environment Variables:
+```ini
+DATABASE_URL="postgresql+asyncpg://<username>:<password>@<neon-host>.neon.tech/<dbname>?ssl=require"
+ML_API_BASE_URL="https://d27aph0gu4g2ie.cloudfront.net"
+```
+The application dynamically translates standard `postgres://` or `postgresql://` connection strings to `postgresql+asyncpg://` for SQLAlchemy 2 async support.
+
+### 2. External ML YOLO Service & Exponential Backoff
+The ML client communicates with `https://d27aph0gu4g2ie.cloudfront.net` (configurable via `ML_API_BASE_URL`):
+- `GET /health` ensures model availability.
+- `POST /detect` handles image inspection (max 10MB, confidence default 0.25).
+- `POST /detect/video` handles video tracking (max 50MB, frame_stride default 2).
+- HTTP `429` (Rate Limited) and `503` (Service Unavailable) automatically trigger up to 4 exponential backoff retries with delays: `1s`, `2s`, `4s`, `6s`.
+
+### 3. Background Video Processing & Object Storage
+- For heavy multi-minute video streams, consider queueing files to AWS S3 / Cloudflare R2 and processing via background workers (e.g., Celery / ARQ).
 
 ---
 

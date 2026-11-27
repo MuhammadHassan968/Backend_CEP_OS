@@ -1,10 +1,11 @@
 import logging
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator, Dict
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, close_db, init_db
 from app.core.seed import seed_demo_data
@@ -25,11 +26,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info(f"Starting {settings.PROJECT_NAME} v{settings.VERSION}...")
 
     # 1. Ensure uploads directory exists
-    upload_dir = settings.upload_path
-    logger.info(f"Storage directory ensured at: {upload_dir.resolve()}")
+    try:
+        upload_dir = settings.upload_path
+        logger.info(f"Storage directory ensured at: {upload_dir.resolve()}")
+    except Exception as exc:
+        logger.warning(f"Storage directory check warning: {exc}")
 
     # 2. Initialize database schema and tables
-    await init_db()
+    try:
+        await init_db()
+    except Exception as exc:
+        logger.warning(f"Database initialization warning: {exc}")
 
     # 3. Automatically seed demo data if database is empty
     try:
@@ -43,7 +50,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # 4. Pre-warm ML HTTP client
     try:
         await ml_client.get_client()
-        logger.info(f"Connected to ML Service base URL: {settings.ML_API_URL}")
+        logger.info(f"Connected to ML Service base URL: {settings.ml_base_url}")
     except Exception as exc:
         logger.warning(f"Could not pre-warm ML client: {exc}")
 
@@ -51,8 +58,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # 5. Cleanup on shutdown
     logger.info("Application shutting down...")
-    await ml_client.close()
-    await close_db()
+    try:
+        await ml_client.close()
+    except Exception:
+        pass
+    try:
+        await close_db()
+    except Exception:
+        pass
     logger.info("Application shutdown complete.")
 
 
@@ -71,7 +84,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Configure Full CORS Middleware (allow_origins=["*"], all methods & headers)
+# Configure CORS Middleware (allow_origins=["*"], all methods & headers)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -81,11 +94,14 @@ app.add_middleware(
 )
 
 # Mount Uploads directory as Static Files for image/video access
-app.mount(
-    "/uploads",
-    StaticFiles(directory=str(settings.upload_path)),
-    name="uploads",
-)
+try:
+    app.mount(
+        "/uploads",
+        StaticFiles(directory=str(settings.upload_path)),
+        name="uploads",
+    )
+except Exception as exc:
+    logger.warning(f"Could not mount static uploads directory: {exc}")
 
 
 # Exception handler for external ML detection service errors
@@ -109,25 +125,46 @@ app.include_router(analytics_router, prefix=settings.API_V1_PREFIX)
 app.include_router(demo_router, prefix=settings.API_V1_PREFIX)
 
 
-# System Health & Root Endpoints
-@app.get("/", tags=["System"])
-async def root() -> dict:
+# Root Endpoint - redirects to /docs
+@app.get("/", tags=["System"], include_in_schema=False)
+async def root_redirect() -> RedirectResponse:
+    """Redirect root to OpenAPI interactive documentation."""
+    return RedirectResponse(url="/docs", status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+
+
+# Health Check Endpoints
+@app.get(
+    f"{settings.API_V1_PREFIX}/health",
+    tags=["System"],
+    status_code=status.HTTP_200_OK,
+    summary="API v1 Health & ML Service Status",
+)
+@app.get("/health", tags=["System"], status_code=status.HTTP_200_OK, include_in_schema=False)
+async def health_check() -> Dict[str, Any]:
+    """Check health of backend, database connectivity, and external ML inference service."""
+    # Test DB connectivity
+    db_status = "connected"
+    try:
+        async with AsyncSessionLocal() as session:
+            await session.execute(text("SELECT 1"))
+    except Exception as exc:
+        db_status = f"unhealthy: {str(exc)}"
+
+    # Test ML service health
+    ml_health = await ml_client.health()
+    ml_healthy = ml_health.get("status") in ("ok", "healthy") or ml_health.get("model_loaded") is True
+
+    overall_status = "healthy" if db_status == "connected" and ml_healthy else "degraded"
+
     return {
+        "status": overall_status,
+        "version": settings.VERSION,
         "service": settings.PROJECT_NAME,
-        "version": settings.VERSION,
-        "documentation": "/docs",
-        "health": "/health",
-        "api_v1": settings.API_V1_PREFIX,
-    }
-
-
-@app.get("/health", tags=["System"], status_code=status.HTTP_200_OK)
-async def health_check() -> dict:
-    return {
-        "status": "healthy",
-        "version": settings.VERSION,
-        "database": "connected",
-        "ml_service_url": settings.ML_API_URL,
+        "database": db_status,
+        "ml_service": {
+            "base_url": settings.ml_base_url,
+            **ml_health,
+        },
     }
 
 

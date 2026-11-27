@@ -21,14 +21,17 @@ logger = logging.getLogger(__name__)
 
 def create_demo_placeholder_image(filename: str, label: str = "Demo Road Surface") -> str:
     """Create a placeholder image in the uploads directory for demo data."""
-    target_path = settings.upload_path / filename
-    if not target_path.exists():
-        img = Image.new("RGB", (640, 480), color=(90, 95, 100))
-        draw = ImageDraw.Draw(img)
-        # Draw road asphalt texture & line
-        draw.line([(0, 240), (640, 240)], fill=(220, 220, 200), width=3)
-        draw.text((20, 20), f"Demo Sample: {label}", fill=(255, 255, 255))
-        img.save(target_path, format="JPEG", quality=85)
+    try:
+        target_path = settings.upload_path / filename
+        if not target_path.exists():
+            img = Image.new("RGB", (640, 480), color=(90, 95, 100))
+            draw = ImageDraw.Draw(img)
+            # Draw road asphalt texture & line
+            draw.line([(0, 240), (640, 240)], fill=(220, 220, 200), width=3)
+            draw.text((20, 20), f"Demo Sample: {label}", fill=(255, 255, 255))
+            img.save(target_path, format="JPEG", quality=85)
+    except Exception as exc:
+        logger.warning(f"Could not persist demo placeholder image '{filename}': {exc}")
     return f"/uploads/{filename}"
 
 

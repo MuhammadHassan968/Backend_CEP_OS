@@ -13,8 +13,9 @@ ENV/
 .env
 !.env.example
 
-# SQLite Database
+# SQLite Database files
 *.db
+*.db-journal
 *.sqlite
 *.sqlite3
 
@@ -22,11 +23,18 @@ ENV/
 uploads/*
 !uploads/.gitkeep
 
+# Vercel & build artifacts
+.vercel/
+dist/
+build/
+*.egg-info/
+
 # Operating System & IDE artifacts
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
 
-# Temporary test image
+# Temporary test image and media
 test_damage_sample.jpg
+*.tmp

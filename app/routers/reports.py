@@ -279,23 +279,30 @@ async def report_video_damage(
     # Validate extension
     filename = file.filename or "video.mp4"
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+    allowed_exts = settings.ALLOWED_VIDEO_EXTENSIONS
+    if ext not in allowed_exts:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail=f"Unsupported video format '.{ext}'. Allowed: {', '.join(sorted(ALLOWED_VIDEO_EXTENSIONS))}",
+            detail=f"Unsupported video format '.{ext}'. Allowed: {', '.join(sorted(allowed_exts))}",
         )
 
     # Read and save video
     video_bytes = await file.read()
     if len(video_bytes) == 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded video is empty.")
-    if len(video_bytes) > 50 * 1024 * 1024:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Video exceeds 50MB limit.")
+    if len(video_bytes) > settings.max_video_upload_size_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Video exceeds maximum allowed size of {settings.MAX_VIDEO_UPLOAD_SIZE_MB}MB.",
+        )
 
     unique_video_name = f"{uuid.uuid4().hex}.{ext}"
     video_path = settings.upload_path / unique_video_name
-    async with aiofiles.open(video_path, "wb") as out:
-        await out.write(video_bytes)
+    try:
+        async with aiofiles.open(video_path, "wb") as out:
+            await out.write(video_bytes)
+    except Exception as exc:
+        logger.warning(f"Could not persist video to disk: {exc}")
 
     video_url = f"/uploads/{unique_video_name}"
 

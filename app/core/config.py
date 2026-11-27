@@ -1,6 +1,7 @@
+import os
 from pathlib import Path
-from typing import List, Union
-from pydantic import Field, field_validator
+from typing import List, Optional, Union
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,7 +20,7 @@ class Settings(BaseSettings):
     DEBUG: bool = False
 
     # Database settings
-    DATABASE_URL: str = "sqlite+aiosqlite:///./road_damage.db"
+    DATABASE_URL: Optional[str] = "sqlite+aiosqlite:///./road_damage.db"
 
     # CORS Configuration
     CORS_ORIGINS: List[str] = ["*"]
@@ -42,27 +43,78 @@ class Settings(BaseSettings):
     # File Upload settings
     UPLOAD_DIR: str = "uploads"
     MAX_UPLOAD_SIZE_MB: int = 10
+    MAX_VIDEO_UPLOAD_SIZE_MB: int = 50
     ALLOWED_EXTENSIONS: set[str] = {"jpg", "jpeg", "png", "webp"}
     ALLOWED_MIME_TYPES: set[str] = {
         "image/jpeg",
         "image/png",
         "image/webp",
     }
+    ALLOWED_VIDEO_EXTENSIONS: set[str] = {"mp4", "mov", "avi", "mkv"}
 
     # External ML YOLO API settings
-    ML_API_URL: str = "https://d27aph0gu4g2ie.cloudfront.net"
+    ML_API_BASE_URL: str = "https://d27aph0gu4g2ie.cloudfront.net"
+    ML_API_URL: Optional[str] = None  # Backward-compatibility alias
     ML_API_ENDPOINT: str = "/detect"
+    ML_API_HEALTH_ENDPOINT: str = "/health"
+    ML_API_VIDEO_ENDPOINT: str = "/detect/video"
     ML_API_TIMEOUT_SECONDS: float = 30.0
+    ML_VIDEO_TIMEOUT_SECONDS: float = 120.0
     ML_DEFAULT_CONFIDENCE: float = 0.25
-    ML_MAX_RETRIES: int = 2
+    ML_MAX_RETRIES: int = 4
+    ML_RETRY_DELAYS: List[float] = [1.0, 2.0, 4.0, 6.0]
+
+    @property
+    def ml_base_url(self) -> str:
+        """Resolve base URL preferring ML_API_BASE_URL or fallback to ML_API_URL."""
+        url = self.ML_API_BASE_URL or self.ML_API_URL or "https://d27aph0gu4g2ie.cloudfront.net"
+        return url.rstrip("/")
+
+    @property
+    def database_url_resolved(self) -> str:
+        """
+        Normalize and resolve database connection URL.
+        - Translates postgres:// or postgresql:// to postgresql+asyncpg://
+        - Translates sqlite:// to sqlite+aiosqlite://
+        - Falls back to /tmp/road_damage.db on Vercel serverless when SQLite is used
+        """
+        raw_url = self.DATABASE_URL.strip() if self.DATABASE_URL else ""
+        is_vercel = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+
+        if raw_url:
+            if raw_url.startswith("postgres://"):
+                return "postgresql+asyncpg://" + raw_url[len("postgres://"):]
+            if raw_url.startswith("postgresql://") and not raw_url.startswith("postgresql+asyncpg://"):
+                return "postgresql+asyncpg://" + raw_url[len("postgresql://"):]
+            if raw_url.startswith("sqlite://") and not raw_url.startswith("sqlite+aiosqlite://"):
+                sqlite_path = raw_url[len("sqlite://"):]
+                if is_vercel and not sqlite_path.startswith("/tmp"):
+                    return "sqlite+aiosqlite:////tmp/road_damage.db"
+                return "sqlite+aiosqlite://" + sqlite_path
+            if is_vercel and "sqlite" in raw_url and "/tmp" not in raw_url:
+                return "sqlite+aiosqlite:////tmp/road_damage.db"
+            return raw_url
+
+        # Default fallback
+        if is_vercel:
+            return "sqlite+aiosqlite:////tmp/road_damage.db"
+        return "sqlite+aiosqlite:///./road_damage.db"
 
     @property
     def max_upload_size_bytes(self) -> int:
         return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
     @property
+    def max_video_upload_size_bytes(self) -> int:
+        return self.MAX_VIDEO_UPLOAD_SIZE_MB * 1024 * 1024
+
+    @property
     def upload_path(self) -> Path:
-        path = Path(self.UPLOAD_DIR)
+        is_vercel = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+        if is_vercel and self.UPLOAD_DIR == "uploads":
+            path = Path("/tmp/uploads")
+        else:
+            path = Path(self.UPLOAD_DIR)
         path.mkdir(parents=True, exist_ok=True)
         return path
 

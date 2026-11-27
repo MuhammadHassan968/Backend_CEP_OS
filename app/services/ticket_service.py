@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import aiofiles
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import String, desc, func, or_, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.ticket import (
@@ -30,6 +30,7 @@ from app.schemas.ticket import (
     ReportCreateForm,
     TicketListResponse,
     TicketUpdate,
+    TopCriticalTicketItem,
 )
 from app.services.ml_client import MLClient, MLServiceError, ml_client
 
@@ -37,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Calculate the great circle distance in meters between two coordinates."""
+    """Calculate the great circle distance in meters between two GPS coordinates."""
     r = 6371000.0  # Earth's radius in meters
     phi1 = math.radians(lat1)
     phi2 = math.radians(lat2)
@@ -61,7 +62,7 @@ class TicketService:
     # ========================================================
 
     async def validate_and_save_image(self, file: UploadFile) -> Tuple[str, str, str, bytes]:
-        """Validate uploaded image format, size and save to uploads/."""
+        """Validate uploaded image format, size and save to upload directory."""
         if not file.filename:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -76,13 +77,13 @@ class TicketService:
             )
 
         content_type = file.content_type or ""
+        ext_mime_map = {
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+        }
         if content_type not in settings.ALLOWED_MIME_TYPES:
-            ext_mime_map = {
-                "jpg": "image/jpeg",
-                "jpeg": "image/jpeg",
-                "png": "image/png",
-                "webp": "image/webp",
-            }
             if ext in ext_mime_map:
                 content_type = ext_mime_map[ext]
             else:
@@ -108,8 +109,11 @@ class TicketService:
         target_dir = settings.upload_path
         file_path = target_dir / unique_name
 
-        async with aiofiles.open(file_path, "wb") as out_file:
-            await out_file.write(file_bytes)
+        try:
+            async with aiofiles.open(file_path, "wb") as out_file:
+                await out_file.write(file_bytes)
+        except Exception as exc:
+            logger.warning(f"Could not persist upload to disk: {exc}")
 
         relative_path = f"{settings.UPLOAD_DIR}/{unique_name}"
         web_url = f"/uploads/{unique_name}"
@@ -122,7 +126,7 @@ class TicketService:
 
     @staticmethod
     async def generate_ticket_code(db: AsyncSession) -> str:
-        """Generate formatted ticket code: RD-YYYY-XXXX."""
+        """Generate formatted ticket code: RD-YYYY-XXXX (e.g. RD-2026-0001)."""
         current_year = datetime.datetime.now(datetime.timezone.utc).year
         prefix = f"RD-{current_year}-"
 
@@ -150,9 +154,13 @@ class TicketService:
         """
         Priority = (highest_detection_severity × 70) + road_tier_bonus + confirmation_bonus
         Road bonuses: highway: +20, main_road: +10, residential: +0
-        Confirmation bonus: +5 per additional report
+        Confirmation bonus: +5 per additional report (capped at 100 overall)
         Clamp between 0 and 100.
-        Assign severity level based on score.
+        Assign severity level based on score thresholds (35, 60, 80):
+          - < 35: Low
+          - 35 to < 60: Medium
+          - 60 to <= 80: High
+          - > 80: Critical
         """
         tier_normalized = str(road_tier).lower()
         if "highway" in tier_normalized:
@@ -163,10 +171,9 @@ class TicketService:
             road_tier_bonus = 0.0
 
         confirmation_bonus = max(0, report_count - 1) * 5.0
-        raw_priority = (highest_detection_severity * 70.0) + road_tier_bonus + confirmation_bonus
+        raw_priority = (float(highest_detection_severity) * 70.0) + road_tier_bonus + confirmation_bonus
         clamped_score = min(100.0, max(0.0, round(raw_priority, 2)))
 
-        # Assign severity based on clamped priority score
         if clamped_score < 35.0:
             severity = SeverityLevel.LOW.value
         elif clamped_score < 60.0:
@@ -184,7 +191,6 @@ class TicketService:
         if not detections:
             return "D00", "Undetermined / Clean Surface", 0.0
 
-        # Sort by severity score descending
         sorted_dets = sorted(detections, key=lambda d: d.severity_score, reverse=True)
         top = sorted_dets[0]
         return top.code or "D00", top.class_name or "Damage", float(top.severity_score)
@@ -234,7 +240,6 @@ class TicketService:
         """
         rel_path, filename, web_url, file_bytes = await self.validate_and_save_image(file)
 
-        # Call external YOLO detection service
         ml_result: MLDetectionResponse = await self.ml_client.detect(
             file_bytes=file_bytes,
             filename=filename,
@@ -269,10 +274,8 @@ class TicketService:
                 f"Geospatial duplicate detected for {primary_code} at ({form_data.latitude}, {form_data.longitude}). "
                 f"Reusing existing Ticket {existing_ticket.ticket_code} (ID: {existing_ticket.id})."
             )
-            # 1. Reuse existing ticket & increment report count
             existing_ticket.report_count += 1
 
-            # 2. Add new report
             report = TicketReport(
                 ticket_id=existing_ticket.id,
                 source_type=source_type_val,
@@ -281,7 +284,6 @@ class TicketService:
             )
             db.add(report)
 
-            # 3. Recalculate priority & severity (+5 confirmation bonus per additional report, max 100)
             existing_max_sev = max(existing_ticket.max_severity_score, highest_severity)
             new_score, new_sev = self.calculate_priority_score(
                 highest_detection_severity=existing_max_sev,
@@ -291,7 +293,6 @@ class TicketService:
             existing_ticket.priority_score = new_score
             existing_ticket.severity_level = new_sev
 
-            # Append new detections to detections_json if any
             if detections_payload:
                 current_detections = list(existing_ticket.detections_json or [])
                 current_detections.extend(detections_payload)
@@ -301,7 +302,7 @@ class TicketService:
             await db.refresh(existing_ticket)
             return existing_ticket
 
-        # Otherwise, create a new Ticket and its initial TicketReport
+        # Create new Ticket and initial TicketReport
         ticket_code = await self.generate_ticket_code(db)
         priority_score, severity_level = self.calculate_priority_score(
             highest_detection_severity=highest_severity,
@@ -310,7 +311,7 @@ class TicketService:
         )
 
         road_display = form_data.road_name or form_data.address or "Roadway"
-        title = f"{primary_name} detected on {road_display[:50]}"
+        title = f"{primary_name} on {road_display[:50]}"
 
         new_ticket = DamageTicket(
             ticket_code=ticket_code,
@@ -368,7 +369,7 @@ class TicketService:
         """
         Corridor work-order bundling:
         Find other PENDING tickets within the specified radius using Haversine distance,
-        excluding the requested ticket.
+        excluding the requested ticket, sorted nearest first.
         """
         target_ticket = await self.get_ticket_by_id(db, ticket_id)
 
@@ -425,10 +426,8 @@ class TicketService:
         """
         ticket = await self.get_ticket_by_id(db, ticket_id)
 
-        # Save after_image
         rel_path, filename, web_url, file_bytes = await self.validate_and_save_image(after_image)
 
-        # Call ML detection on after_image
         try:
             ml_result: MLDetectionResponse = await self.ml_client.detect(
                 file_bytes=file_bytes,
@@ -474,7 +473,7 @@ class TicketService:
                 residual_critical_detections=residual_critical,
             )
 
-        # Otherwise repair is verified!
+        # Repair verified successfully
         ticket.status = TicketStatus.RESOLVED.value
         ticket.repaired_at = datetime.datetime.now(datetime.timezone.utc)
         await db.commit()
@@ -492,7 +491,7 @@ class TicketService:
         )
 
     # ========================================================
-    # Ticket Queries & Standard CRUD
+    # Ticket Queries & Standard Operations
     # ========================================================
 
     async def get_ticket_by_id(self, db: AsyncSession, ticket_id: int) -> DamageTicket:
@@ -597,7 +596,6 @@ class TicketService:
                 if new_status == TicketStatus.RESOLVED.value and not ticket.repaired_at:
                     ticket.repaired_at = datetime.datetime.now(datetime.timezone.utc)
             elif field == "priority" and value is not None:
-                # Manual priority override
                 pri_val = value.value if isinstance(value, RepairPriority) else str(value)
                 pri_map = {"CRITICAL": 85.0, "HIGH": 65.0, "MEDIUM": 45.0, "LOW": 20.0}
                 ticket.priority_score = pri_map.get(pri_val.upper(), ticket.priority_score)
@@ -634,67 +632,81 @@ class TicketService:
         if total_tickets == 0:
             return AnalyticsSummary(
                 total_tickets=0,
-                open_tickets=0,
-                in_progress_tickets=0,
-                repaired_tickets=0,
-                critical_priority_tickets=0,
-                average_severity_score=0.0,
-                average_priority_score=0.0,
-                by_status={},
-                by_severity={},
-                by_priority={},
-                by_damage_type={},
-                recent_tickets=[],
+                by_status={"PENDING": 0, "IN_PROGRESS": 0, "RESOLVED": 0, "NEEDS_REVIEW": 0},
+                by_class={"D00": 0, "D10": 0, "D20": 0, "D40": 0},
+                by_severity={"Low": 0, "Medium": 0, "High": 0, "Critical": 0},
+                top_critical_tickets=[],
             )
 
         status_stmt = select(DamageTicket.status, func.count(DamageTicket.id)).group_by(DamageTicket.status)
         status_counts = dict((await db.execute(status_stmt)).all())
 
+        class_stmt = select(DamageTicket.primary_class_code, func.count(DamageTicket.id)).group_by(DamageTicket.primary_class_code)
+        class_raw = dict((await db.execute(class_stmt)).all())
+        by_class = {
+            "D00": class_raw.get("D00", 0),
+            "D10": class_raw.get("D10", 0),
+            "D20": class_raw.get("D20", 0),
+            "D40": class_raw.get("D40", 0),
+        }
+        for k, v in class_raw.items():
+            if k not in by_class:
+                by_class[k] = v
+
         sev_stmt = select(DamageTicket.severity_level, func.count(DamageTicket.id)).group_by(DamageTicket.severity_level)
         sev_counts = dict((await db.execute(sev_stmt)).all())
 
-        pri_counts = {
-            "CRITICAL": 0,
-            "HIGH": 0,
-            "MEDIUM": 0,
-            "LOW": 0,
-        }
-        all_tickets_stmt = select(DamageTicket.priority_score)
-        scores = (await db.execute(all_tickets_stmt)).scalars().all()
-        for s in scores:
-            if s >= 80.0:
-                pri_counts["CRITICAL"] += 1
-            elif s >= 60.0:
-                pri_counts["HIGH"] += 1
-            elif s >= 35.0:
-                pri_counts["MEDIUM"] += 1
-            else:
-                pri_counts["LOW"] += 1
-
-        dmg_stmt = select(DamageTicket.primary_class_name, func.count(DamageTicket.id)).group_by(DamageTicket.primary_class_name)
-        dmg_counts = dict((await db.execute(dmg_stmt)).all())
-
-        avg_stmt = select(
-            func.avg(DamageTicket.priority_score),
+        top_crit_stmt = (
+            select(DamageTicket)
+            .order_by(
+                DamageTicket.priority_score.desc(),
+                DamageTicket.created_at.desc(),
+            )
+            .limit(5)
         )
-        avg_pri = round(float((await db.execute(avg_stmt)).scalar() or 0.0), 2)
+        top_crit_records = (await db.execute(top_crit_stmt)).scalars().all()
 
-        recent_stmt = select(DamageTicket).order_by(DamageTicket.created_at.desc()).limit(5)
-        recent_tickets = (await db.execute(recent_stmt)).scalars().all()
+        top_critical_tickets = [
+            TopCriticalTicketItem(
+                id=t.id,
+                ticket_code=t.ticket_code,
+                primary_class_code=t.primary_class_code,
+                primary_class_name=t.primary_class_name,
+                severity_level=t.severity_level,
+                priority_score=t.priority_score,
+                latitude=t.latitude,
+                longitude=t.longitude,
+                road_name=t.road_name,
+                status=t.status,
+            )
+            for t in top_crit_records
+        ]
+
+        avg_stmt = select(func.avg(DamageTicket.priority_score))
+        avg_pri = round(float((await db.execute(avg_stmt)).scalar() or 0.0), 2)
 
         return AnalyticsSummary(
             total_tickets=total_tickets,
             open_tickets=status_counts.get(TicketStatus.PENDING.value, 0),
             in_progress_tickets=status_counts.get(TicketStatus.IN_PROGRESS.value, 0),
             repaired_tickets=status_counts.get(TicketStatus.RESOLVED.value, 0),
-            critical_priority_tickets=pri_counts.get("CRITICAL", 0),
-            average_severity_score=0.0,
+            critical_priority_tickets=sev_counts.get("Critical", 0),
             average_priority_score=avg_pri,
-            by_status=status_counts,
-            by_severity=sev_counts,
-            by_priority=pri_counts,
-            by_damage_type=dmg_counts,
-            recent_tickets=[DamageTicketResponse.model_validate(t) for t in recent_tickets],
+            by_status={
+                TicketStatus.PENDING.value: status_counts.get(TicketStatus.PENDING.value, 0),
+                TicketStatus.IN_PROGRESS.value: status_counts.get(TicketStatus.IN_PROGRESS.value, 0),
+                TicketStatus.RESOLVED.value: status_counts.get(TicketStatus.RESOLVED.value, 0),
+                TicketStatus.NEEDS_REVIEW.value: status_counts.get(TicketStatus.NEEDS_REVIEW.value, 0),
+            },
+            by_class=by_class,
+            by_severity={
+                SeverityLevel.LOW.value: sev_counts.get(SeverityLevel.LOW.value, 0),
+                SeverityLevel.MEDIUM.value: sev_counts.get(SeverityLevel.MEDIUM.value, 0),
+                SeverityLevel.HIGH.value: sev_counts.get(SeverityLevel.HIGH.value, 0),
+                SeverityLevel.CRITICAL.value: sev_counts.get(SeverityLevel.CRITICAL.value, 0),
+            },
+            top_critical_tickets=top_critical_tickets,
+            recent_tickets=[DamageTicketResponse.model_validate(t) for t in top_crit_records],
         )
 
 

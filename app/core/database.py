@@ -10,13 +10,19 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Determine connection arguments based on database dialect
+db_url = settings.database_url_resolved
+engine_kwargs = {
+    "echo": settings.DEBUG,
+    "future": True,
+    "pool_pre_ping": True,
+}
+
+if "sqlite" in db_url:
+    engine_kwargs["connect_args"] = {"check_same_thread": False}
+
 # Create asynchronous SQLAlchemy engine
-engine = create_async_engine(
-    settings.DATABASE_URL,
-    echo=settings.DEBUG,
-    future=True,
-    connect_args={"check_same_thread": False} if "sqlite" in settings.DATABASE_URL else {},
-)
+engine = create_async_engine(db_url, **engine_kwargs)
 
 # Create session maker
 AsyncSessionLocal = async_sessionmaker(
@@ -47,10 +53,9 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 async def init_db() -> None:
     """Initialize database tables."""
-    # Import models here to ensure they are registered with Base.metadata
     import app.models.ticket  # noqa: F401
 
-    logger.info("Initializing database tables...")
+    logger.info(f"Initializing database tables on {db_url.split('@')[-1] if '@' in db_url else db_url}...")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     logger.info("Database tables initialized successfully.")
