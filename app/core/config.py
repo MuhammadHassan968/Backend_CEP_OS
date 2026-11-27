@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from typing import List, Optional, Union
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -75,6 +76,7 @@ class Settings(BaseSettings):
         """
         Normalize and resolve database connection URL.
         - Translates postgres:// or postgresql:// to postgresql+asyncpg://
+        - Strips incompatible query parameters (e.g., sslmode, channel_binding) for asyncpg
         - Translates sqlite:// to sqlite+aiosqlite://
         - Falls back to /tmp/road_damage.db on Vercel serverless when SQLite is used
         """
@@ -83,9 +85,21 @@ class Settings(BaseSettings):
 
         if raw_url:
             if raw_url.startswith("postgres://"):
-                return "postgresql+asyncpg://" + raw_url[len("postgres://"):]
-            if raw_url.startswith("postgresql://") and not raw_url.startswith("postgresql+asyncpg://"):
-                return "postgresql+asyncpg://" + raw_url[len("postgresql://"):]
+                raw_url = "postgresql+asyncpg://" + raw_url[len("postgres://"):]
+            elif raw_url.startswith("postgresql://") and not raw_url.startswith("postgresql+asyncpg://"):
+                raw_url = "postgresql+asyncpg://" + raw_url[len("postgresql://"):]
+
+            # Strip query parameters unsupported by asyncpg in connection URLs (e.g. Neon's ?sslmode=require)
+            if "postgresql+asyncpg" in raw_url:
+                parsed = urlparse(raw_url)
+                if parsed.query:
+                    params = parse_qs(parsed.query, keep_blank_values=True)
+                    for unsupported in ["sslmode", "channel_binding"]:
+                        params.pop(unsupported, None)
+                    new_query = urlencode(params, doseq=True)
+                    raw_url = urlunparse(parsed._replace(query=new_query))
+                return raw_url
+
             if raw_url.startswith("sqlite://") and not raw_url.startswith("sqlite+aiosqlite://"):
                 sqlite_path = raw_url[len("sqlite://"):]
                 if is_vercel and not sqlite_path.startswith("/tmp"):

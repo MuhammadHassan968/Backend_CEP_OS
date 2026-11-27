@@ -1,14 +1,15 @@
 import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, Dict
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.core.config import settings
-from app.core.database import AsyncSessionLocal, close_db, init_db
-from app.core.seed import seed_demo_data
+from app.core.database import AsyncSessionLocal, close_db, ensure_db_initialized
 from app.routers import analytics_router, demo_router, reports_router, tickets_router
 from app.services.ml_client import MLServiceError, ml_client
 
@@ -32,22 +33,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as exc:
         logger.warning(f"Storage directory check warning: {exc}")
 
-    # 2. Initialize database schema and tables
+    # 2. Initialize database schema & seed demo data if empty
     try:
-        await init_db()
+        await ensure_db_initialized()
     except Exception as exc:
-        logger.warning(f"Database initialization warning: {exc}")
+        logger.warning(f"Database initialization warning in lifespan: {exc}")
 
-    # 3. Automatically seed demo data if database is empty
-    try:
-        async with AsyncSessionLocal() as session:
-            seeded = await seed_demo_data(session, force=False)
-            if seeded > 0:
-                logger.info(f"Auto-seeded {seeded} demo tickets around Rawalpindi & Islamabad corridors.")
-    except Exception as exc:
-        logger.warning(f"Demo seeding check encountered an issue: {exc}")
-
-    # 4. Pre-warm ML HTTP client
+    # 3. Pre-warm ML HTTP client
     try:
         await ml_client.get_client()
         logger.info(f"Connected to ML Service base URL: {settings.ml_base_url}")
@@ -56,7 +48,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     yield
 
-    # 5. Cleanup on shutdown
+    # 4. Cleanup on shutdown
     logger.info("Application shutting down...")
     try:
         await ml_client.close()
@@ -93,6 +85,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 # Mount Uploads directory as Static Files for image/video access
 try:
     app.mount(
@@ -104,7 +97,7 @@ except Exception as exc:
     logger.warning(f"Could not mount static uploads directory: {exc}")
 
 
-# Exception handler for external ML detection service errors
+# Specific Exception handler for external ML detection service errors
 @app.exception_handler(MLServiceError)
 async def ml_service_exception_handler(request: Request, exc: MLServiceError) -> JSONResponse:
     logger.error(f"ML Service Error occurred on {request.url.path}: {exc.message}")
@@ -114,6 +107,45 @@ async def ml_service_exception_handler(request: Request, exc: MLServiceError) ->
             "error": "ML_SERVICE_ERROR",
             "message": exc.message,
             "status_code": exc.status_code,
+            "detail": exc.message,
+            "type": type(exc).__name__,
+        },
+    )
+
+
+# Global Exception Handler returning structured JSON instead of plain text 500
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    # Preserve client-facing HTTP exceptions (400, 404, 413, 415, 422, etc.)
+    if isinstance(exc, (HTTPException, StarletteHTTPException)):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=getattr(exc, "headers", None),
+        )
+    if isinstance(exc, RequestValidationError):
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={"detail": exc.errors()},
+        )
+    if isinstance(exc, MLServiceError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": "ML_SERVICE_ERROR",
+                "message": exc.message,
+                "status_code": exc.status_code,
+                "detail": exc.message,
+                "type": type(exc).__name__,
+            },
+        )
+
+    logger.exception(f"Unhandled runtime exception on {request.method} {request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "detail": str(exc),
+            "type": type(exc).__name__,
         },
     )
 
@@ -142,15 +174,14 @@ async def root_redirect() -> RedirectResponse:
 @app.get("/health", tags=["System"], status_code=status.HTTP_200_OK, include_in_schema=False)
 async def health_check() -> Dict[str, Any]:
     """Check health of backend, database connectivity, and external ML inference service."""
-    # Test DB connectivity
     db_status = "connected"
     try:
+        await ensure_db_initialized()
         async with AsyncSessionLocal() as session:
             await session.execute(text("SELECT 1"))
     except Exception as exc:
         db_status = f"unhealthy: {str(exc)}"
 
-    # Test ML service health
     ml_health = await ml_client.health()
     ml_healthy = ml_health.get("status") in ("ok", "healthy") or ml_health.get("model_loaded") is True
 
