@@ -79,13 +79,16 @@ async def ensure_db_initialized() -> None:
         logger.info("Running lazy database initialization...")
         await init_db()
 
-        # Check and auto-seed demo data if DB is empty
+        # Check and auto-seed demo data & demo users if tables are empty
         try:
-            from app.core.seed import seed_demo_data
+            from app.core.seed import seed_demo_data, seed_demo_users
             async with AsyncSessionLocal() as session:
-                seeded = await seed_demo_data(session, force=False)
-                if seeded > 0:
-                    logger.info(f"Auto-seeded {seeded} demo tickets on lazy initialization.")
+                seeded_tickets = await seed_demo_data(session, force=False)
+                if seeded_tickets > 0:
+                    logger.info(f"Auto-seeded {seeded_tickets} demo tickets on lazy initialization.")
+                seeded_users = await seed_demo_users(session)
+                if seeded_users > 0:
+                    logger.info(f"Auto-seeded {seeded_users} demo users on lazy initialization.")
         except Exception as seed_exc:
             logger.warning(f"Demo auto-seeding warning during lazy init: {seed_exc}")
 
@@ -109,6 +112,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 async def init_db() -> None:
     """Initialize database tables."""
     import app.models.ticket  # noqa: F401
+    import app.models.user  # noqa: F401
 
     sanitized_url = db_url.split("@")[-1] if "@" in db_url else db_url
     logger.info(f"Initializing database tables on {sanitized_url}...")

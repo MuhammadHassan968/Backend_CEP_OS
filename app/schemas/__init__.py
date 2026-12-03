@@ -15,6 +15,12 @@ from app.schemas.ticket import (
     ProofOfRepairVerificationResponse,
     AnalyticsSummary,
 )
+from app.schemas.auth import (
+    LoginRequest,
+    RegisterRequest,
+    TokenResponse,
+    UserResponse,
+)
 
 __all__ = [
     "DetectionItem",
@@ -31,4 +37,8 @@ __all__ = [
     "NearbyBundleResponse",
     "ProofOfRepairVerificationResponse",
     "AnalyticsSummary",
+    "LoginRequest",
+    "RegisterRequest",
+    "TokenResponse",
+    "UserResponse",
 ]

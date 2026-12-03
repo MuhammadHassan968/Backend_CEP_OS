@@ -307,3 +307,41 @@ async def seed_demo_data(db: AsyncSession, force: bool = False) -> int:
     await db.commit()
     logger.info(f"Demo seeding finished: inserted {inserted} sample tickets.")
     return inserted
+
+
+async def seed_demo_users(db: AsyncSession) -> int:
+    """
+    Seed demo accounts (OFFICIAL & CITIZEN) only when the users table is empty.
+    Always stores bcrypt-hashed passwords.
+    """
+    from app.core.security import hash_password
+    from app.models.user import User, UserRole
+
+    count_stmt = select(func.count(User.id))
+    existing_count = (await db.execute(count_stmt)).scalar() or 0
+    if existing_count > 0:
+        logger.info(f"Users table already contains {existing_count} user(s). Skipping demo user seeding.")
+        return 0
+
+    demo_users = [
+        User(
+            full_name="RDA Rawalpindi Official",
+            email="official@rda.gov.pk",
+            hashed_password=hash_password("Admin@123"),
+            role=UserRole.OFFICIAL.value,
+            department="RDA Rawalpindi",
+            is_active=True,
+        ),
+        User(
+            full_name="Demo Citizen",
+            email="citizen@example.com",
+            hashed_password=hash_password("User@123"),
+            role=UserRole.CITIZEN.value,
+            department=None,
+            is_active=True,
+        ),
+    ]
+    db.add_all(demo_users)
+    await db.commit()
+    logger.info("Seeded 2 demo user accounts (official@rda.gov.pk, citizen@example.com).")
+    return len(demo_users)

@@ -9,6 +9,7 @@ from app.models.ticket import (
     RoadTier,
     SourceType,
 )
+from app.models.user import User, UserRole
 
 __all__ = [
     "DamageTicket",
@@ -19,4 +20,6 @@ __all__ = [
     "RepairPriority",
     "RoadTier",
     "SourceType",
+    "User",
+    "UserRole",
 ]

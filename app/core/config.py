@@ -1,9 +1,15 @@
+import logging
 import os
 from pathlib import Path
 from typing import List, Optional, Union
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_DEV_JWT_SECRET = "dev-local-jwt-secret-key-change-in-production"
+_warned_jwt_fallback = False
 
 
 class Settings(BaseSettings):
@@ -64,6 +70,31 @@ class Settings(BaseSettings):
     ML_DEFAULT_CONFIDENCE: float = 0.25
     ML_MAX_RETRIES: int = 4
     ML_RETRY_DELAYS: List[float] = [1.0, 2.0, 4.0, 6.0]
+
+    # JWT Authentication settings
+    JWT_SECRET_KEY: Optional[str] = None
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+
+    @property
+    def jwt_secret_key(self) -> str:
+        """
+        Resolve JWT signing secret from environment variables, with a local development fallback.
+        Logs a warning if the fallback secret is used in production / non-debug environments.
+        """
+        global _warned_jwt_fallback
+        secret = (self.JWT_SECRET_KEY or "").strip()
+        if secret and secret != "change-this-to-a-strong-random-secret-in-production":
+            return secret
+
+        is_prod = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME") or not self.DEBUG)
+        if is_prod and not _warned_jwt_fallback:
+            logger.warning(
+                "JWT_SECRET_KEY is not configured! Using local development fallback secret. "
+                "Set a strong random JWT_SECRET_KEY environment variable in production."
+            )
+            _warned_jwt_fallback = True
+        return _DEFAULT_DEV_JWT_SECRET
 
     @property
     def ml_base_url(self) -> str:

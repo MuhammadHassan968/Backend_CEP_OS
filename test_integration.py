@@ -162,18 +162,35 @@ async def run_integration_tests():
 
         # 8. Test Status Update (IN_PROGRESS & RESOLVED with AI proof-of-repair)
         print("\n[8/8] Testing PATCH /api/v1/tickets/{ticket_id}/status...")
-        # 8a. Transition to IN_PROGRESS
+        # 8a. Verify unauthenticated request is rejected
+        unauth_patch = await client.patch(
+            f"/api/v1/tickets/{sample_id}/status",
+            json={"status": "IN_PROGRESS"},
+        )
+        assert unauth_patch.status_code == 401, f"Expected 401, got {unauth_patch.status_code}"
+
+        # 8b. Authenticate as seeded OFFICIAL user
+        login_res = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "official@rda.gov.pk", "password": "Admin@123"},
+        )
+        assert login_res.status_code == 200, f"Official login failed: {login_res.text}"
+        official_headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+        # 8c. Transition to IN_PROGRESS
         patch_ip = await client.patch(
             f"/api/v1/tickets/{sample_id}/status",
+            headers=official_headers,
             json={"status": "IN_PROGRESS", "repair_notes": "CDA Road Maintenance Unit dispatched."},
         )
         assert patch_ip.status_code == 200
         assert patch_ip.json()["status"] == "IN_PROGRESS"
         print("  PATCH status to IN_PROGRESS -> Success.")
 
-        # 8b. Transition to RESOLVED with clean after_image (triggering AI proof-of-repair verification)
+        # 8d. Transition to RESOLVED with clean after_image (triggering AI proof-of-repair verification)
         patch_res = await client.patch(
             f"/api/v1/tickets/{sample_id}/status",
+            headers=official_headers,
             data={"status": "RESOLVED", "repair_notes": "Cold-mix asphalt patch laid and compacted."},
             files={"after_image": ("after_repair_clean.jpg", clean_img, "image/jpeg")},
         )

@@ -10,7 +10,7 @@ from sqlalchemy import text
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, close_db, ensure_db_initialized
-from app.routers import analytics_router, demo_router, reports_router, tickets_router
+from app.routers import analytics_router, auth_router, demo_router, reports_router, tickets_router
 from app.services.ml_client import MLServiceError, ml_client
 
 # Configure structured logging
@@ -151,6 +151,7 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
 
 
 # Include API v1 Routers
+app.include_router(auth_router, prefix=settings.API_V1_PREFIX)
 app.include_router(reports_router, prefix=settings.API_V1_PREFIX)
 app.include_router(tickets_router, prefix=settings.API_V1_PREFIX)
 app.include_router(analytics_router, prefix=settings.API_V1_PREFIX)

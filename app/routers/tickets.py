@@ -3,7 +3,9 @@ from typing import Any, Dict, Optional, Union
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
+from app.core.security import require_official
 from app.models.ticket import RepairPriority, SeverityLevel, TicketStatus
+from app.models.user import User
 from app.schemas.ticket import (
     DamageTicketResponse,
     NearbyBundleResponse,
@@ -90,7 +92,7 @@ async def get_nearby_bundle(
     "/{ticket_id}/status",
     summary="Update Ticket Status (IN_PROGRESS / RESOLVED)",
     description=(
-        "Transition ticket lifecycle status. When resolving with an `after_image`, "
+        "Transition ticket lifecycle status (OFFICIAL role required). When resolving with an `after_image`, "
         "triggers automated AI proof-of-repair verification through YOLO detection."
     ),
 )
@@ -98,6 +100,7 @@ async def update_ticket_status(
     ticket_id: int,
     request: Request,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_official),
 ) -> Any:
     content_type = request.headers.get("content-type", "")
 
